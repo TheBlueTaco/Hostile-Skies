@@ -169,10 +169,7 @@ public class SpawnRaidCommand {
             return false;
         }
 
-        // Cap spawn distance to 70% of simulation distance
-        int simDist = level.getServer().getPlayerList().getSimulationDistance() * 16;
-        double maxSpawnDist = simDist * 0.7;
-        double spawnDist = Math.min(ship.spawning.spawnDistance, maxSpawnDist);
+        double spawnDist = ship.spawning.spawnDistance;
         double patrolRadius = ship.spawning.circleRadius;
         int terrainClear = ship.spawning.terrainClearance;
         int minAltSea = ship.spawning.minAltitudeAboveSea;

@@ -8,6 +8,7 @@ import dev.thebluetaco.hostileskies.raid.RaidConfig;
 import dev.thebluetaco.hostileskies.raid.RaidManager;
 import dev.thebluetaco.hostileskies.raid.RaidSavedData;
 import dev.thebluetaco.hostileskies.raid.RaidSpawnSystem;
+import dev.thebluetaco.hostileskies.raid.RaidTickets;
 import dev.thebluetaco.hostileskies.registry.ModEntityTypes;
 import dev.thebluetaco.hostileskies.registry.ModItems;
 import dev.thebluetaco.hostileskies.ship.ShipRegistry;
@@ -34,6 +35,7 @@ import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.ModContainer;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.fml.config.ModConfig;
+import net.neoforged.fml.event.lifecycle.FMLCommonSetupEvent;
 import net.neoforged.fml.loading.FMLEnvironment;
 import net.neoforged.neoforge.client.gui.ConfigurationScreen;
 import net.neoforged.neoforge.client.gui.IConfigScreenFactory;
@@ -41,6 +43,7 @@ import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.AddReloadListenerEvent;
 import net.neoforged.neoforge.event.RegisterCommandsEvent;
 import net.neoforged.neoforge.event.entity.living.LivingDeathEvent;
+import net.neoforged.neoforge.event.entity.living.LivingDropsEvent;
 import net.neoforged.neoforge.event.entity.living.LivingIncomingDamageEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerInteractEvent;
 import net.neoforged.neoforge.event.tick.ServerTickEvent;
@@ -74,6 +77,7 @@ public class HostileSkies {
         ModEntityTypes.register(modEventBus);
         ModItems.register(modEventBus);
         modContainer.registerConfig(ModConfig.Type.COMMON, RaidConfig.SPEC);
+        modEventBus.addListener(this::onCommonSetup);
         if (FMLEnvironment.dist.isClient()) {
             modContainer.registerExtensionPoint(IConfigScreenFactory.class, ConfigurationScreen::new);
         }
@@ -87,6 +91,10 @@ public class HostileSkies {
             if (lootrLoaded) HostileSkies.debug("Lootr detected. Enabled lootr chests for raid ships");
         }
         return lootrLoaded;
+    }
+
+    private void onCommonSetup(FMLCommonSetupEvent event) {
+        event.enqueueWork(RaidTickets::register);
     }
 
     @SubscribeEvent
@@ -205,6 +213,12 @@ public class HostileSkies {
         if (event.getEntity() instanceof ServerPlayer player) {
             RaidManager.onPlayerDeath(player);
         }
+    }
+
+    @SubscribeEvent
+    public void onLivingDrops(LivingDropsEvent event) {
+        if (event.getEntity().level().isClientSide) return;
+        RaidManager.tagDropsAboard(event.getEntity(), event.getDrops());
     }
 
     @SubscribeEvent

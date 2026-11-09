@@ -43,6 +43,8 @@ import net.minecraft.sounds.SoundSource;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.MobSpawnType;
 import net.minecraft.world.entity.PathfinderMob;
@@ -65,6 +67,7 @@ import org.joml.Quaterniond;
 import org.joml.Vector3d;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -87,6 +90,8 @@ public class RaidManager {
     private static final int VENT_MAX_INTERVAL = 8 * 20;
     private static final int RATTLE_MIN_INTERVAL = 3 * 20;
     private static final int RATTLE_MAX_INTERVAL = 8 * 20;
+    private static final int PRESENCE_CHECK_INTERVAL = 20;
+    private static final int ABANDON_LOG_INTERVAL = 30 * 20;
 
     // Might change these sounds out for custom ones in the future
     private static final String BORED_HORN_SOUND = "minecraft:item.goat_horn.sound.7";
@@ -142,37 +147,8 @@ public class RaidManager {
         return raid.ship.name;
     }
 
-    /** Active non-evicted raids counting toward the global cap. */
     public static int getActiveRaidCount() {
-        int count = 0;
-        for (TrackedRaid raid : activeRaids) {
-            if (!raid.evicted) count++;
-        }
-        return count;
-    }
-
-    /**
-     * Evicts the oldest unloaded, never-engaged raid to free a cap slot.
-     * The evicted raid departs when next loaded. Loaded/engaged raids are never evicted. */
-    public static boolean tryEvictForCapacity() {
-        TrackedRaid oldest = null;
-        for (TrackedRaid raid : activeRaids) {
-            if (raid.evicted || raid.engaged) continue;
-            if (raid.phase == RaidPhase.CAPTURED) continue;
-            ServerSubLevelContainer container = SubLevelContainer.getContainer(raid.level);
-            if (container == null) continue;
-            if (container.getSubLevel(raid.subLevelId) != null) continue;
-            if (oldest == null || raid.spawnTick < oldest.spawnTick) {
-                oldest = raid;
-            }
-        }
-        if (oldest == null) return false;
-
-        oldest.evicted = true;
-        HostileSkies.LOGGER.info(
-                "Evicted raid {} ({}) for capacity. It will depart when next loaded",
-                oldest.ship.name, oldest.subLevelId);
-        return true;
+        return activeRaids.size();
     }
 
     /** True if the wheel position is currently locked by a raid. */
@@ -216,49 +192,18 @@ public class RaidManager {
         HostileSkies.LOGGER.warn("captureShipAtWheel: no raid found for wheel at {}", wheelPlotAbs);
     }
 
-    /**
-     * True if the player is locked by an active raid: targeted by a non-evicted
-     * raid that is either engaged or currently loaded. Unloaded raids that were never
-     * engaged don't lock. The next raid supersedes them via registerTargetedPlayers. */
+    /** True if any active raid targets this player. Abandonment bounds how long that lasts. */
     public static boolean isPlayerInActiveRaid(UUID playerId) {
         for (TrackedRaid raid : activeRaids) {
-            if (!raid.targetedPlayerIds.contains(playerId)) continue;
-            if (raid.evicted) continue;
-            if (raid.engaged) return true;
-            ServerSubLevelContainer container = SubLevelContainer.getContainer(raid.level);
-            if (container != null && container.getSubLevel(raid.subLevelId) != null) {
-                return true;
-            }
+            if (raid.targetedPlayerIds.contains(playerId)) return true;
         }
         return false;
     }
 
-    /** Associates player UUIDs with the most recent raid and evicts any older
-     * unloaded never-engaged raids targeting the same players. */
+    /** Associates player UUIDs with the most recently spawned raid. */
     public static void registerTargetedPlayers(List<UUID> playerIds) {
         if (activeRaids.isEmpty()) return;
         TrackedRaid latest = activeRaids.getLast();
-
-        for (TrackedRaid raid : activeRaids) {
-            if (raid == latest || raid.evicted || raid.engaged) continue;
-            boolean shared = false;
-            for (UUID id : playerIds) {
-                if (raid.targetedPlayerIds.contains(id)) {
-                    shared = true;
-                    break;
-                }
-            }
-            if (!shared) continue;
-            ServerSubLevelContainer container = SubLevelContainer.getContainer(raid.level);
-            if (container == null || container.getSubLevel(raid.subLevelId) != null) {
-                continue;
-            }
-            raid.evicted = true;
-            HostileSkies.LOGGER.info(
-                    "Superseded raid {} ({}). Its target has a new raid. Departs when next loaded",
-                    raid.ship.name, raid.subLevelId);
-        }
-
         latest.targetedPlayerIds.addAll(playerIds);
         HostileSkies.debug("Registered {} targeted player(s) for raid {}",
                 playerIds.size(), latest.subLevelId);
@@ -287,7 +232,7 @@ public class RaidManager {
         }
     }
 
-    public static void track(ServerLevel level, SubLevel subLevel, ShipTemplate ship,
+    public static void track(ServerLevel level, ServerSubLevel subLevel, ShipTemplate ship,
                              Vec3 spawnOrigin, Vec3 patrolCenter, Quaterniond spawnOrientation,
                              SpawnRaidCommand.PlacementResult placement, int badOmenLevel,
                              double orbitSign) {
@@ -312,6 +257,9 @@ public class RaidManager {
             pendingDiagMode = null;
         }
         activeRaids.add(raid);
+        RaidTickets.hold(subLevel);
+        // Persist now so a crash can't leave a ticketed ship with no raid to fly it
+        syncToSavedData(level.getServer());
     }
 
     // Main tick
@@ -363,6 +311,7 @@ public class RaidManager {
                 raid.steamBridgeTicks = STEAM_BRIDGE_TICKS;
                 raid.bridgeFillSucceeded = false;
                 raid.bridgeExtensions = 0;
+                RaidTickets.hold(ssl);
                 applyFuelTopOff(raid, ssl, "reload");
                 HostileSkies.debug("Raid {} reloaded. Steam bridge rearmed", raid.subLevelId);
             }
@@ -401,10 +350,9 @@ public class RaidManager {
                 spawnChainEntity(raid, ssl);
             }
 
-            // Evicted raids depart as soon as they load
-            if (raid.evicted && !isDeparting(raid.phase) && raid.phase != RaidPhase.CAPTURED) {
-                if (raid.phase == RaidPhase.MERCY) restoreNormalControls(raid, ssl);
-                beginBoredDeparture(raid, ssl, "evicted for capacity");
+            if ((raid.phase == RaidPhase.APPROACHING || raid.phase == RaidPhase.PATROLLING)
+                    && currentTick % PRESENCE_CHECK_INTERVAL == 0) {
+                tickAbandonment(raid, ssl);
             }
 
             // Release crew from sub-level pin after init settles
@@ -441,6 +389,7 @@ public class RaidManager {
                     }
                 }
                 case CAPTURED -> {
+                    RaidTickets.release(ssl);
                     unlockAndDiscardChain(raid);
                     applyEndCooldowns(raid, server);
                     return true;
@@ -616,8 +565,6 @@ public class RaidManager {
         tag.putBoolean("controlsApplied", raid.controlsApplied);
         tag.putBoolean("balloonFilled", raid.balloonFilled);
         tag.putBoolean("crewSpawned", raid.crewSpawned);
-        tag.putBoolean("engaged", raid.engaged);
-        tag.putBoolean("evicted", raid.evicted);
         tag.putBoolean("pendingRemoval", raid.pendingRemoval);
         tag.putInt("departTicks", raid.departTicks);
         tag.putInt("ticksAlive", currentTick - raid.spawnTick);
@@ -715,8 +662,6 @@ public class RaidManager {
                     tag.getDouble("poseQX"), tag.getDouble("poseQY"),
                     tag.getDouble("poseQZ"), tag.getDouble("poseQW"));
         }
-        raid.engaged = tag.getBoolean("engaged");
-        raid.evicted = tag.getBoolean("evicted");
         raid.pendingRemoval = tag.getBoolean("pendingRemoval");
         raid.departTicks = tag.getInt("departTicks");
 
@@ -1144,22 +1089,8 @@ public class RaidManager {
                 multiplier, multiplied, raid.badOmenLevel);
     }
 
-    /** Activates captain combat AI and marks the raid as engaged. */
+    /** Activates captain combat AI. */
     public static void activateCaptain(PathfinderMob captain, Player attacker) {
-        for (String tag : captain.getTags()) {
-            if (tag.startsWith(CAPTAIN_RAID_PREFIX)) {
-                try {
-                    UUID raidId = UUID.fromString(tag.substring(CAPTAIN_RAID_PREFIX.length()));
-                    for (TrackedRaid raid : activeRaids) {
-                        if (raid.subLevelId.equals(raidId)) {
-                            raid.engaged = true;
-                            break;
-                        }
-                    }
-                } catch (IllegalArgumentException ignored) {}
-            }
-        }
-
         captain.removeTag(CAPTAIN_TAG);
         captain.addTag(ACTIVATED_CAPTAIN_TAG);
 
@@ -1278,7 +1209,6 @@ public class RaidManager {
 
     private static void tickPatrol(TrackedRaid raid, ServerSubLevel sl) {
         boolean playerAboard = isPlayerAboard(raid.level, sl);
-        if (playerAboard) raid.engaged = true;
         if (playerAboard && !raid.playerAboardLastTick) {
             HostileSkies.debug("Player detected aboard, pausing patrol timer");
         } else if (!playerAboard && raid.playerAboardLastTick) {
@@ -1311,9 +1241,7 @@ public class RaidManager {
             SubLevel sl = container.getSubLevel(raid.subLevelId);
             if (sl == null || sl.isRemoved() || !(sl instanceof ServerSubLevel ssl)) continue;
 
-            BoundingBox3dc b = sl.boundingBox();
-            AABB area = new AABB(b.minX(), b.minY(), b.minZ(),
-                    b.maxX(), b.maxY(), b.maxZ()).inflate(2);
+            AABB area = aboardArea(sl);
             if (!area.contains(player.position().x, player.position().y, player.position().z))
                 continue;
 
@@ -1334,7 +1262,7 @@ public class RaidManager {
     }
 
     private static void enterMercy(TrackedRaid raid, ServerSubLevel sl) {
-        raid.engaged = true;
+        raid.mercyTicks = 0;
         transition(raid, RaidPhase.MERCY, "player death aboard");
         applyMercyControls(raid, sl);
     }
@@ -1344,12 +1272,85 @@ public class RaidManager {
         restoreNormalControls(raid, sl);
     }
 
+    /** Waits for the player to return aboard up to the mercy timeout */
     private static void tickMercy(TrackedRaid raid, ServerSubLevel sl) {
         if (isPlayerAboard(raid.level, sl)) {
             exitMercy(raid, sl);
             return;
         }
+        if (++raid.mercyTicks >= RaidConfig.mercyTimeoutTicks()) {
+            restoreNormalControls(raid, sl);
+            raid.navigator.straightenWheel(sl, "depart-straighten");
+            beginBoredDeparture(raid, sl, "mercy expired");
+            return;
+        }
         raid.navigator.tickPatrol(sl);
+    }
+
+    // Abandonment
+
+    /** Triggers a bored departure once no player has been near for the grace period. Runs every PRESENCE_CHECK_INTERVAL. */
+    private static void tickAbandonment(TrackedRaid raid, ServerSubLevel sl) {
+        if (anyPlayerNear(raid, sl)) {
+            if (raid.unattendedTicks > 0) {
+                HostileSkies.debug("Player back in range of {}. Abandon timer reset", raid.ship.name);
+            }
+            raid.unattendedTicks = 0;
+            return;
+        }
+
+        int grace = RaidConfig.abandonTimeTicks();
+        if (raid.unattendedTicks == 0) {
+            HostileSkies.debug("No players in range of {}. Abandoning in {}s", raid.ship.name, grace / 20);
+        }
+        raid.unattendedTicks += PRESENCE_CHECK_INTERVAL;
+
+        if (raid.unattendedTicks >= grace) {
+            raid.navigator.straightenWheel(sl, "depart-straighten");
+            beginBoredDeparture(raid, sl, "abandoned");
+        } else if (raid.unattendedTicks % ABANDON_LOG_INTERVAL == 0) {
+            HostileSkies.debug("Abandoning: {}s / {}s", raid.unattendedTicks / 20, grace / 20);
+        }
+    }
+
+    /** A player within simulation distance (horizontal) of the patrol center or the ship.
+     *  The ship anchor covers routes that leave the patrol area. */
+    private static boolean anyPlayerNear(TrackedRaid raid, ServerSubLevel sl) {
+        double range = raid.level.getServer().getPlayerList().getSimulationDistance() * 16.0;
+        double rangeSq = range * range;
+        Pose3d pose = sl.logicalPose();
+        double shipX = pose.position().x();
+        double shipZ = pose.position().z();
+
+        for (ServerPlayer p : raid.level.players()) {
+            double cx = p.getX() - raid.patrolCenter.x, cz = p.getZ() - raid.patrolCenter.z;
+            double sx = p.getX() - shipX, sz = p.getZ() - shipZ;
+            if (cx * cx + cz * cz <= rangeSq || sx * sx + sz * sz <= rangeSq) return true;
+        }
+        return false;
+    }
+
+    // Death drops
+
+    /** Drops from any death aboard a raid ship leave with the ship. A player's drops
+     *  also gets an unlimited despawn timer to prevent items despawning before the ship leaves.*/
+    public static void tagDropsAboard(LivingEntity dead, Collection<ItemEntity> drops) {
+        if (drops.isEmpty()) return;
+        for (TrackedRaid raid : activeRaids) {
+            if (raid.phase == RaidPhase.CAPTURED || raid.level != dead.level()) continue;
+            ServerSubLevelContainer container = SubLevelContainer.getContainer(raid.level);
+            SubLevel sl = container != null ? container.getSubLevel(raid.subLevelId) : null;
+            if (sl == null || sl.isRemoved()) continue;
+            if (!aboardArea(sl).contains(dead.position())) continue;
+
+            String tag = raidTag(raid);
+            boolean player = dead instanceof Player;
+            for (ItemEntity item : drops) {
+                item.addTag(tag);
+                if (player) item.setUnlimitedLifetime();
+            }
+            return;
+        }
     }
 
     /** Sets levers to mercy signal and informs the navigator of the throttle override. */
@@ -1445,8 +1446,6 @@ public class RaidManager {
      * bump at 10s for a smooth ramp. The 30s timer pauses while a player is aboard. */
     private static boolean tickDepartBored(TrackedRaid raid, ServerSubLevel sl) {
         boolean aboard = isPlayerAboard(raid.level, sl);
-        if (aboard) raid.engaged = true;
-
         if (!aboard) raid.departTicks++;
 
         if (raid.departTicks == BORED_SECOND_BUMP_TICKS) {
@@ -1635,6 +1634,13 @@ public class RaidManager {
                     e.getType().toShortString(), e.blockPosition());
             e.discard();
         }
+        String tag = raidTag(raid);
+        List<Entity> tagged = new ArrayList<>();
+        for (Entity e : raid.level.getAllEntities()) {
+            if (!e.isRemoved() && e.getTags().contains(tag)) tagged.add(e);
+        }
+        tagged.forEach(Entity::discard);
+
         // kills tagged sub-level entities anywhere in the plot
         // and kicks everything else, safely back into the world
         if (sl instanceof ServerSubLevel ssl2) {
@@ -1676,9 +1682,13 @@ public class RaidManager {
 
     // Player checks
 
-    private static boolean isPlayerAboard(ServerLevel level, SubLevel sl) {
+    private static AABB aboardArea(SubLevel sl) {
         BoundingBox3dc b = sl.boundingBox();
-        AABB area = new AABB(b.minX(), b.minY(), b.minZ(), b.maxX(), b.maxY(), b.maxZ()).inflate(2);
+        return new AABB(b.minX(), b.minY(), b.minZ(), b.maxX(), b.maxY(), b.maxZ()).inflate(2);
+    }
+
+    private static boolean isPlayerAboard(ServerLevel level, SubLevel sl) {
+        AABB area = aboardArea(sl);
 
         for (ServerPlayer p : level.players()) {
             if (p.isDeadOrDying()) continue;
@@ -1696,6 +1706,11 @@ public class RaidManager {
     }
 
     private static Vector3d toVec(Vec3 v) { return new Vector3d(v.x, v.y, v.z); }
+
+    /** Tag carried by everything that belongs to one raid: its captain and the drops left aboard. */
+    private static String raidTag(TrackedRaid raid) {
+        return CAPTAIN_RAID_PREFIX + raid.subLevelId;
+    }
 
     // Tracked raid state
 
@@ -1743,10 +1758,10 @@ public class RaidManager {
         List<Mob> stuckCrewEntities = new ArrayList<>();
         int crewStickTicks = 15;
 
-        /** True once a player has boarded, died aboard, or hit the captain. */
-        boolean engaged = false;
-        /** Evicted for cap pressure, slot surrendered, departs on next load. */
-        boolean evicted = false;
+        /** Ticks with no player near during APPROACHING/PATROLLING. Restarts reset it. */
+        int unattendedTicks = 0;
+        /** Ticks spent in the current MERCY phase. Restarts reset it. */
+        int mercyTicks = 0;
         /** Marked by stopraid while unloaded, despawn immediately on next load. */
         boolean pendingRemoval = false;
         /** Ticks loaded while awaiting pendingRemoval despawn to let Sable settle. */

@@ -19,6 +19,8 @@ public class RaidConfig {
     public static final ModConfigSpec.DoubleValue spawnChanceMax;
     public static final ModConfigSpec.DoubleValue spawnChanceBlockedIncrement;
     public static final ModConfigSpec.IntValue patrolTimeMinutes;
+    public static final ModConfigSpec.IntValue abandonTimeSeconds;
+    public static final ModConfigSpec.IntValue mercyTimeoutMinutes;
 
     // Multiplayer
     public static final ModConfigSpec.IntValue maxActiveRaids;
@@ -81,8 +83,20 @@ public class RaidConfig {
                 .define("debugChatMessages", false);
 
         patrolTimeMinutes = builder
-                .comment("Minutes the raid will patrol for until they get bored and leave.")
+                .comment("Minutes the raid will patrol for until they depart. This timer pauses while a player is aboard.")
                 .defineInRange("patrolTimeMinutes", 14, 1, 60);
+
+        abandonTimeSeconds = builder
+                .comment("How many seconds the raid will continue without a player nearby* before ending early,",
+                         "in order to save server resources.\n\n(set to max to effectively disable)\n",
+                         "*Nearby: Within the server's simulation distance of the ship\n")
+                .defineInRange("abandonTimeSeconds", 180, 5, 3600);
+
+        mercyTimeoutMinutes = builder
+                .comment("Minutes a ship will wait for a dead player to return before it departs.",
+                         "Their dropped items won't despawn while the ship waits, but will leave with it.",
+                         "\nOverrides Patrol time and Abandon time.\n")
+                .defineInRange("mercyTimeoutMinutes", 10, 1, 60);
 
         builder.pop();
 
@@ -273,6 +287,14 @@ public class RaidConfig {
 
     public static int patrolTimeTicks() {
         return patrolTimeMinutes.get() * 60 * 20;
+    }
+
+    public static int abandonTimeTicks() {
+        return abandonTimeSeconds.get() * 20;
+    }
+
+    public static int mercyTimeoutTicks() {
+        return mercyTimeoutMinutes.get() * 60 * 20;
     }
 
     public static int personalCooldownTicks() {

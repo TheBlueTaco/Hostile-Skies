@@ -12,7 +12,7 @@ public enum RaidPhase {
     PATROLLING,
     /** Player died aboard — ship slows to half speed, mercy timer active. */
     MERCY,
-    /** Patrol expired or evicted. Ship turns away, throttles up, and leaves. */
+    /** Patrol expired, raid abandoned, or mercy timed out. Ship turns away, throttles up, and leaves. */
     DEPARTING_BORED,
     /** Captain killed, unclaimed. Alarm sounds, straight course, destruction imminent. */
     DEPARTING_EMERGENCY,

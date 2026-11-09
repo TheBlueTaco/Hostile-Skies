@@ -50,16 +50,11 @@ public class RaidSpawnSystem {
 
         int activeCount = RaidManager.getActiveRaidCount();
         if (activeCount >= RaidConfig.maxActiveRaids.get()) {
-            // Try to reclaim a slot from an unloaded never-engaged raid
-            if (!RaidManager.tryEvictForCapacity()) {
-                data.incrementSpawnChance(RaidConfig.spawnChanceBlockedIncrement.get());
-                HostileSkies.debug("Spawn blocked (max raids {}/{}), chance now {}%",
-                        activeCount, RaidConfig.maxActiveRaids.get(),
-                        String.format("%.1f", data.getCurrentSpawnChance()));
-                return;
-            }
-            HostileSkies.debug("Cap reached ({}/{}) but a slot was reclaimed by eviction",
-                    activeCount, RaidConfig.maxActiveRaids.get());
+            data.incrementSpawnChance(RaidConfig.spawnChanceBlockedIncrement.get());
+            HostileSkies.debug("Spawn blocked (max raids {}/{}), chance now {}%",
+                    activeCount, RaidConfig.maxActiveRaids.get(),
+                    String.format("%.1f", data.getCurrentSpawnChance()));
+            return;
         }
 
         List<PlayerGroup> groups = new ArrayList<>();
