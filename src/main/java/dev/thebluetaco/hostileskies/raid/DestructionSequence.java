@@ -9,6 +9,7 @@ import dev.ryanhcode.sable.companion.math.Pose3d;
 import dev.ryanhcode.sable.sublevel.ServerSubLevel;
 import dev.ryanhcode.sable.sublevel.SubLevel;
 import dev.ryanhcode.sable.sublevel.plot.EmbeddedPlotLevelAccessor;
+import dev.ryanhcode.sable.sublevel.storage.SubLevelRemovalReason;
 import dev.thebluetaco.hostileskies.HostileSkies;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Vec3i;
@@ -254,9 +255,10 @@ public class DestructionSequence {
             ServerSubLevelContainer container =
                     (ServerSubLevelContainer) SubLevelContainer.getContainer(level);
             if (container != null) {
+                // Remove instead of markRemoved(). Fixes a crash when cleaning up debris in the void sea
                 SubLevel sl = container.getSubLevel(d.subLevelId);
-                if (sl != null) {
-                    sl.markRemoved();
+                if (sl != null && !sl.isRemoved()) {
+                    container.removeSubLevel(sl, SubLevelRemovalReason.REMOVED);
                     HostileSkies.debug("Cleaned up debris sub-level {}", d.subLevelId);
                 }
             }

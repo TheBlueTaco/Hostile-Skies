@@ -117,13 +117,9 @@ public class RaidSavedData extends SavedData {
         return activeRaidsNbt;
     }
 
-    public void setActiveRaidsNbt(ListTag nbt) {
-        this.activeRaidsNbt = nbt;
-        setDirty();
-    }
-
-    public void clearStoredRaidsNbt() {
-        this.activeRaidsNbt = new ListTag();
+    @Override
+    public boolean isDirty() {
+        return super.isDirty() || RaidManager.hasRaids();
     }
 
     // Serialization
@@ -151,7 +147,7 @@ public class RaidSavedData extends SavedData {
 
         tag.putDouble("spawnChance", currentSpawnChance);
         tag.putLong("lastAttemptTick", lastSpawnAttemptTick);
-        tag.put("activeRaids", activeRaidsNbt);
+        tag.put("activeRaids", RaidManager.savedRaidsParsed() ? RaidManager.serializeRaids() : activeRaidsNbt);
 
         return tag;
     }

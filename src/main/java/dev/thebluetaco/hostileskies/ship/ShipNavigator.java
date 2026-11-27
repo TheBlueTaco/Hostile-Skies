@@ -7,12 +7,16 @@ import dev.simulated_team.simulated.content.blocks.steering_wheel.SteeringWheelB
 import dev.simulated_team.simulated.content.blocks.swivel_bearing.SwivelBearingBlockEntity;
 import dev.thebluetaco.hostileskies.HostileSkies;
 import dev.thebluetaco.hostileskies.raid.RaidManager;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+import it.unimi.dsi.fastutil.longs.LongSet;
 import net.minecraft.core.BlockPos;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Quaterniondc;
@@ -139,6 +143,9 @@ public class ShipNavigator {
     private Double avoidBearingDeg = null;
     private double avoidSeverity = 0.0;
     private boolean throttleReduced = false;
+    /** Chunks the terrain scans tried to read since RaidManager last took them. */
+    private LongSet scoutChunks = new LongOpenHashSet();
+    private int lastUnloadedProbes = 0;
 
     private int lastAppliedLift = Integer.MIN_VALUE;
     private int lastAppliedThrottle = Integer.MIN_VALUE;
@@ -418,6 +425,7 @@ public class ShipNavigator {
         double[] clearance = new double[PROBE_BEARINGS_DEG.length];
         double nearForwardClearance = Double.POSITIVE_INFINITY;
         double worstForwardTerrain = Double.NEGATIVE_INFINITY;
+        int unloadedProbes = 0;
 
         for (int i = 0; i < PROBE_BEARINGS_DEG.length; i++) {
             double b = Math.toRadians(PROBE_BEARINGS_DEG[i]);
@@ -428,9 +436,12 @@ public class ShipNavigator {
             for (double f : PROBE_FRACTIONS) {
                 int sx = (int) Math.floor(t.x + dir.x * lookahead * f);
                 int sz = (int) Math.floor(t.z + dir.z * lookahead * f);
-                if (!level.hasChunkAt(new BlockPos(sx, 0, sz))) continue;
-
-                int terrain = level.getHeight(Heightmap.Types.MOTION_BLOCKING, sx, sz);
+                scoutChunks.add(ChunkPos.asLong(sx >> 4, sz >> 4));
+                double terrain = terrainHeight(sx, sz);
+                if (Double.isNaN(terrain)) {
+                    unloadedProbes++;
+                    continue;
+                }
                 worstTerrain = Math.max(worstTerrain, terrain);
 
                 if (i == 0 && f == PROBE_FRACTIONS[0]) {
@@ -442,6 +453,12 @@ public class ShipNavigator {
                     ? Double.POSITIVE_INFINITY
                     : safeY - worstTerrain;
         }
+
+        if (unloadedProbes != lastUnloadedProbes && HostileSkies.debugLogging) {
+            HostileSkies.LOGGER.info("[Nav] {} of {} terrain probes unloaded, skipping them",
+                    unloadedProbes, PROBE_BEARINGS_DEG.length * PROBE_FRACTIONS.length);
+        }
+        lastUnloadedProbes = unloadedProbes;
 
         double forwardClearance = clearance[0];
 
@@ -500,6 +517,20 @@ public class ShipNavigator {
                 throttleReduced = false;
             }
         }
+    }
+
+    /** Surface height at x, z, or NaN when that chunk isn't loaded. Never loads a chunk so a scan can't stall the server. */
+    private double terrainHeight(int x, int z) {
+        LevelChunk chunk = level.getChunkSource().getChunkNow(x >> 4, z >> 4);
+        if (chunk == null) return Double.NaN;
+        return chunk.getHeight(Heightmap.Types.MOTION_BLOCKING, x & 15, z & 15) + 1;
+    }
+
+    /** Hands RaidManager the chunks scanned since the last call, so it can keep them loaded for the next scans. */
+    public LongSet takeScoutChunks() {
+        LongSet taken = scoutChunks;
+        if (!taken.isEmpty()) scoutChunks = new LongOpenHashSet();
+        return taken;
     }
 
     private void applyLiftAndThrottle(ServerSubLevel sl) {

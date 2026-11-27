@@ -39,15 +39,6 @@ public class SteeringWheelLockMixin {
         boolean holdingOrders = player.getItemInHand(InteractionHand.MAIN_HAND).is(ModItems.CAPTAINS_ORDERS.get())
                              || player.getItemInHand(InteractionHand.OFF_HAND).is(ModItems.CAPTAINS_ORDERS.get());
         if (holdingOrders) {
-            if (player.level().isClientSide) {
-                // play feedback immediately for client
-                player.playSound(SoundEvents.VAULT_INSERT_ITEM, 1.0f, 0.8f);
-                player.displayClientMessage(
-                        Component.literal("\u00a72\u00a7l\u00a72Ship captured! \u00a7aThe helm is now yours."),
-                        true);
-            }
-            // Return null -> "no quiet interaction" -> standard interaction path continues,
-            // packet reaches server -> RightClickBlock event fires -> server processes capture
             cir.setReturnValue(null);
             return;
         }

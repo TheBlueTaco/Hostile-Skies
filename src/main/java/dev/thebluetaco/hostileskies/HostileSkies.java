@@ -8,7 +8,6 @@ import dev.thebluetaco.hostileskies.raid.RaidConfig;
 import dev.thebluetaco.hostileskies.raid.RaidManager;
 import dev.thebluetaco.hostileskies.raid.RaidSavedData;
 import dev.thebluetaco.hostileskies.raid.RaidSpawnSystem;
-import dev.thebluetaco.hostileskies.raid.RaidTickets;
 import dev.thebluetaco.hostileskies.registry.ModEntityTypes;
 import dev.thebluetaco.hostileskies.registry.ModItems;
 import dev.thebluetaco.hostileskies.ship.ShipRegistry;
@@ -35,7 +34,6 @@ import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.ModContainer;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.fml.config.ModConfig;
-import net.neoforged.fml.event.lifecycle.FMLCommonSetupEvent;
 import net.neoforged.fml.loading.FMLEnvironment;
 import net.neoforged.neoforge.client.gui.ConfigurationScreen;
 import net.neoforged.neoforge.client.gui.IConfigScreenFactory;
@@ -47,7 +45,7 @@ import net.neoforged.neoforge.event.entity.living.LivingDropsEvent;
 import net.neoforged.neoforge.event.entity.living.LivingIncomingDamageEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerInteractEvent;
 import net.neoforged.neoforge.event.tick.ServerTickEvent;
-import net.neoforged.neoforge.event.server.ServerStoppingEvent;
+import net.neoforged.neoforge.event.server.ServerStoppedEvent;
 import net.neoforged.neoforge.event.village.VillagerTradesEvent;
 import org.slf4j.Logger;
 import java.util.Optional;
@@ -77,7 +75,6 @@ public class HostileSkies {
         ModEntityTypes.register(modEventBus);
         ModItems.register(modEventBus);
         modContainer.registerConfig(ModConfig.Type.COMMON, RaidConfig.SPEC);
-        modEventBus.addListener(this::onCommonSetup);
         if (FMLEnvironment.dist.isClient()) {
             modContainer.registerExtensionPoint(IConfigScreenFactory.class, ConfigurationScreen::new);
         }
@@ -91,10 +88,6 @@ public class HostileSkies {
             if (lootrLoaded) HostileSkies.debug("Lootr detected. Enabled lootr chests for raid ships");
         }
         return lootrLoaded;
-    }
-
-    private void onCommonSetup(FMLCommonSetupEvent event) {
-        event.enqueueWork(RaidTickets::register);
     }
 
     @SubscribeEvent
@@ -152,8 +145,8 @@ public class HostileSkies {
     }
 
     @SubscribeEvent
-    public void onServerStopping(ServerStoppingEvent event) {
-        RaidManager.onServerStopping(event.getServer());
+    public void onServerStopped(ServerStoppedEvent event) {
+        RaidManager.onServerStopped();
         server = null;
     }
 
@@ -198,8 +191,7 @@ public class HostileSkies {
                     LOGGER.info("Captain killed by {}! Total kills: {}, highest tier: {}",
                             killer.getName().getString(), kills, tier);
 
-                    ItemStack orders = new ItemStack(ModItems.CAPTAINS_ORDERS.get());
-                    captain.spawnAtLocation(orders);
+                    RaidManager.dropCaptainsOrders(captain);
                     LOGGER.info("Captain dropped Captain's Orders at ({}, {}, {})",
                             (int) captain.getX(), (int) captain.getY(), (int) captain.getZ());
                 } else {
@@ -236,8 +228,8 @@ public class HostileSkies {
         }
     }
 
-    /** Server-side handler for locked steering wheel interactions.
-     * The mixin handles client-side visuals (sound + message). */
+    /** Server-side handler for locked steering wheel interactions. Capture feedback is sent from here
+     * because only the server knows which raid the wheel belongs to. The mixin handles the plain locked feedback. */
     @SubscribeEvent
     public void onRightClick(PlayerInteractEvent.RightClickBlock event) {
         if (event.getLevel().isClientSide) return;
@@ -260,10 +252,28 @@ public class HostileSkies {
         if (holdingOrders && RaidConfig.enableShipCapture.get()) {
             InteractionHand ordersHand = player.getItemInHand(InteractionHand.MAIN_HAND)
                     .is(ModItems.CAPTAINS_ORDERS.get()) ? InteractionHand.MAIN_HAND : InteractionHand.OFF_HAND;
-            player.getItemInHand(ordersHand).shrink(1);
+            ItemStack orders = player.getItemInHand(ordersHand);
+
+            if (!RaidManager.ordersMatchWheel(orders, pos)) {
+                if (player instanceof ServerPlayer serverPlayer) {
+                    serverPlayer.playNotifySound(SoundEvents.CHAIN_PLACE, SoundSource.PLAYERS, 1.0f, 0.8f);
+                    serverPlayer.displayClientMessage(
+                            Component.literal("\u00a7l\u00a75These orders belong to another ship!"),
+                            true);
+                }
+                return;
+            }
+
+            orders.shrink(1);
             RaidManager.captureShipAtWheel(pos);
             player.level().playSound(null, pos,
                     SoundEvents.VAULT_OPEN_SHUTTER, SoundSource.BLOCKS, 1.0f, 1.0f);
+            if (player instanceof ServerPlayer serverPlayer) {
+                serverPlayer.playNotifySound(SoundEvents.VAULT_INSERT_ITEM, SoundSource.PLAYERS, 1.0f, 0.8f);
+                serverPlayer.displayClientMessage(
+                        Component.literal("\u00a72\u00a7lShip captured! \u00a7aThe helm is now yours."),
+                        true);
+            }
             LOGGER.info("Player {} captured ship at wheel {}", player.getName().getString(), pos);
         } else {
             if (player instanceof ServerPlayer serverPlayer) {

@@ -14,6 +14,7 @@ import dev.ryanhcode.sable.companion.math.Pose3d;
 import dev.ryanhcode.sable.sublevel.ServerSubLevel;
 import dev.ryanhcode.sable.sublevel.SubLevel;
 import dev.ryanhcode.sable.sublevel.plot.EmbeddedPlotLevelAccessor;
+import dev.ryanhcode.sable.sublevel.storage.SubLevelRemovalReason;
 import dev.simulated_team.simulated.content.blocks.swivel_bearing.SwivelBearingBlockEntity;
 import dev.simulated_team.simulated.content.blocks.portable_engine.PortableEngineBlockEntity;
 import dev.simulated_team.simulated.content.blocks.throttle_lever.ThrottleLeverBlockEntity;
@@ -23,10 +24,14 @@ import dev.thebluetaco.hostileskies.entity.HelmChainsEntity;
 import com.simibubi.create.content.contraptions.actors.seat.SeatBlock;
 import com.simibubi.create.content.redstone.analogLever.AnalogLeverBlockEntity;
 import dev.thebluetaco.hostileskies.registry.ModEntityTypes;
+import dev.thebluetaco.hostileskies.registry.ModItems;
 import dev.thebluetaco.hostileskies.ship.ShipNavigator;
 import dev.thebluetaco.hostileskies.ship.ShipRegistry;
 import dev.thebluetaco.hostileskies.ship.ShipTemplate;
+import it.unimi.dsi.fastutil.longs.LongSet;
+import net.minecraft.ChatFormatting;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
@@ -47,10 +52,12 @@ import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.MobSpawnType;
+import net.minecraft.world.entity.OwnableEntity;
 import net.minecraft.world.entity.PathfinderMob;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.item.Items;
+import net.minecraft.world.item.component.CustomData;
+import net.minecraft.world.item.component.ItemLore;
 import net.minecraft.world.item.enchantment.Enchantment;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.RandomizableContainerBlockEntity;
@@ -112,10 +119,10 @@ public class RaidManager {
     // Crew
     public static final String CAPTAIN_TAG = "hostile_skies_captain";
     public static final String ACTIVATED_CAPTAIN_TAG = "hostile_skies_activated_captain";
-    public static final String CAPTAIN_RAID_PREFIX = "hostile_skies_raid_";
+    public static final String RAID_TAG_PREFIX = "hostile_skies_raid_";
+    private static final String ORDERS_RAID_KEY = "hostile_skies_raid";
 
     // Persistence
-    private static final int SYNC_INTERVAL = 200;
     private static final int RESTORE_TIMEOUT_TICKS = 1200;
     /** Max ticks to hold a restored ship while its balloon re-attaches.
      *  Without this, ships fall ~10 blocks per reload before lift kicks in. */
@@ -157,25 +164,41 @@ public class RaidManager {
     }
 
     /** Finds the raid where this captain spawned from and triggers emergency departure. */
-    public static void onCaptainKilledForRaid(net.minecraft.world.entity.Mob captain) {
-        for (String tag : captain.getTags()) {
-            if (tag.startsWith(CAPTAIN_RAID_PREFIX)) {
-                try {
-                    UUID raidId = UUID.fromString(tag.substring(CAPTAIN_RAID_PREFIX.length()));
-                    for (TrackedRaid raid : activeRaids) {
-                        if (raid.subLevelId.equals(raidId)) {
-                            if (raid.phase != RaidPhase.CAPTURED
-                                    && raid.phase != RaidPhase.DEPARTING_EMERGENCY) {
-                                beginEmergencyDeparture(raid);
-                            }
-                            return;
-                        }
-                    }
-                } catch (IllegalArgumentException e) {
-                    HostileSkies.LOGGER.warn("Invalid raid UUID in captain tag: {}", tag);
-                }
-            }
+    public static void onCaptainKilledForRaid(Mob captain) {
+        TrackedRaid raid = raidOf(captain);
+        if (raid != null && raid.phase != RaidPhase.CAPTURED
+                && raid.phase != RaidPhase.DEPARTING_EMERGENCY) {
+            beginEmergencyDeparture(raid);
         }
+    }
+
+    /** Drops Captain's Orders with a key specific to the captain's ship. */
+    public static void dropCaptainsOrders(Mob captain) {
+        TrackedRaid raid = raidOf(captain);
+        ItemStack orders = new ItemStack(ModItems.CAPTAINS_ORDERS.get());
+        if (raid != null) {
+            CompoundTag data = new CompoundTag();
+            data.putUUID(ORDERS_RAID_KEY, raid.subLevelId);
+            orders.set(DataComponents.CUSTOM_DATA, CustomData.of(data));
+            orders.set(DataComponents.LORE, new ItemLore(List.of(
+                    Component.literal("Orders for the " + raid.ship.name).withStyle(ChatFormatting.GRAY))));
+        }
+        ItemEntity dropped = captain.spawnAtLocation(orders);
+        if (dropped != null && raid != null) dropped.addTag(raidTag(raid));
+    }
+
+    /** Orders only open their own ship's helm. Unbound orders from /give open any. */
+    public static boolean ordersMatchWheel(ItemStack orders, BlockPos wheelPlotAbs) {
+        CustomData data = orders.get(DataComponents.CUSTOM_DATA);
+        if (data == null) return true;
+        CompoundTag tag = data.copyTag();
+        if (!tag.hasUUID(ORDERS_RAID_KEY)) return true;
+
+        UUID bound = tag.getUUID(ORDERS_RAID_KEY);
+        for (TrackedRaid raid : activeRaids) {
+            if (wheelPlotAbs.equals(raid.lockedWheelPos)) return raid.subLevelId.equals(bound);
+        }
+        return false;
     }
 
     /** Transitions the raid at this wheel to CAPTURED, then all mod control ceases. */
@@ -209,9 +232,9 @@ public class RaidManager {
                 playerIds.size(), latest.subLevelId);
     }
 
-    public static void onServerStopping(MinecraftServer server) {
-        syncToSavedData(server);
-        HostileSkies.LOGGER.info("Server stopping... Saved {} active raid(s)", activeRaids.size());
+    /** Runs after the final save, which still needs the live raids. */
+    public static void onServerStopped() {
+        HostileSkies.LOGGER.info("Server stopped. Saved {} raid(s)", activeRaids.size() + pendingRestore.size());
         DestructionSequence.clearAllDebris();
         activeRaids.clear();
         lockedWheelPositions.clear();
@@ -257,9 +280,18 @@ public class RaidManager {
             pendingDiagMode = null;
         }
         activeRaids.add(raid);
-        RaidTickets.hold(subLevel);
-        // Persist now so a crash can't leave a ticketed ship with no raid to fly it
-        syncToSavedData(level.getServer());
+
+        // Entities saved in the structure such as item frames and armor stands belong to the ship
+        if (!placement.plotOffset().equals(net.minecraft.core.Vec3i.ZERO)) {
+            net.minecraft.core.Vec3i min = placement.plotOffset();
+            AABB plotBox = new AABB(Vec3.atLowerCornerOf(min),
+                    Vec3.atLowerCornerOf(min.offset(placement.structureSize())));
+            String tag = raidTag(raid);
+            for (Entity e : level.getEntities((Entity) null, plotBox, x -> true)) e.addTag(tag);
+        }
+
+        RaidChunks.leaseHullAround(level, raid.subLevelId,
+                new Vector3d(spawnOrigin.x, spawnOrigin.y, spawnOrigin.z), hullRadius(raid));
     }
 
     // Main tick
@@ -277,7 +309,7 @@ public class RaidManager {
         if (activeRaids.isEmpty()) return;
         int currentTick = server.getTickCount();
 
-        activeRaids.removeIf(raid -> {
+        boolean anyEnded = activeRaids.removeIf(raid -> {
             ServerSubLevelContainer container = SubLevelContainer.getContainer(raid.level);
             if (container == null) return true;
 
@@ -293,9 +325,12 @@ public class RaidManager {
             }
             if (!(subLevel instanceof ServerSubLevel ssl)) return true;
 
-            // stopraid marked this while unloaded, despawn when it loads
-            // stopraid marked this while unloaded — give Sable ~2s to settle
-            // the freshly loaded plot (heat map pass), then despawn
+            if (currentTick % RaidChunks.LEASE_INTERVAL == 0) {
+                RaidChunks.leaseHull(raid.level, raid.subLevelId, ssl.boundingBox());
+            }
+
+            raid.level.resetEmptyTime();
+
             if (raid.pendingRemoval) {
                 raid.removalDelayTicks++;
                 if (raid.removalDelayTicks >= 1) {
@@ -311,7 +346,6 @@ public class RaidManager {
                 raid.steamBridgeTicks = STEAM_BRIDGE_TICKS;
                 raid.bridgeFillSucceeded = false;
                 raid.bridgeExtensions = 0;
-                RaidTickets.hold(ssl);
                 applyFuelTopOff(raid, ssl, "reload");
                 HostileSkies.debug("Raid {} reloaded. Steam bridge rearmed", raid.subLevelId);
             }
@@ -344,7 +378,7 @@ public class RaidManager {
 
             // Respawn stale/missing chain entity after chunk unload cycles
             if (raid.crewSpawned && !raid.steeringWheelPositions.isEmpty()
-                    && raid.phase != RaidPhase.CAPTURED && !isDeparting(raid.phase)
+                    && raid.phase != RaidPhase.CAPTURED
                     && (raid.chainEntity == null || raid.chainEntity.isRemoved())) {
                 HostileSkies.LOGGER.info("Chain entity stale/missing. Respawning..");
                 spawnChainEntity(raid, ssl);
@@ -389,11 +423,15 @@ public class RaidManager {
                     }
                 }
                 case CAPTURED -> {
-                    RaidTickets.release(ssl);
                     unlockAndDiscardChain(raid);
                     applyEndCooldowns(raid, server);
                     return true;
                 }
+            }
+
+            LongSet scoutChunks = raid.navigator.takeScoutChunks();
+            if (!scoutChunks.isEmpty()) {
+                RaidChunks.leaseScout(raid.level, raid.subLevelId, scoutChunks);
             }
 
             if (!isDeparting(raid.phase) && raid.phase != RaidPhase.CAPTURED) {
@@ -403,8 +441,8 @@ public class RaidManager {
             return false;
         });
 
-        if (currentTick % SYNC_INTERVAL == 0) {
-            syncToSavedData(server);
+        if (anyEnded) {
+            RaidSavedData.get(server).setDirty();
         }
     }
 
@@ -430,7 +468,7 @@ public class RaidManager {
                 deferred++;
             }
         }
-        syncToSavedData(server);
+        RaidSavedData.get(server).setDirty();
         HostileSkies.LOGGER.info("Cleared {} raid(s), {} unloaded marked for removal on load",
                 removed, deferred);
         return removed + deferred;
@@ -451,19 +489,27 @@ public class RaidManager {
 
     // Persistence
 
-    /** Serializes all active raids and pending restores into RaidSavedData. */
-    public static void syncToSavedData(MinecraftServer server) {
-        RaidSavedData data = RaidSavedData.get(server);
+    /** True while any raid exists. Their poses change every tick, so RaidSavedData always has something new to save. */
+    public static boolean hasRaids() {
+        return !activeRaids.isEmpty() || !pendingRestore.isEmpty();
+    }
+
+    /** False until the saved raids are read back after a start. Until then RaidSavedData re-saves what it loaded. */
+    public static boolean savedRaidsParsed() {
+        return restoreParsed;
+    }
+
+    /** Called by RaidSavedData as it saves, so each saved pose is the pose Sable saves the sub-level at. */
+    public static ListTag serializeRaids() {
         ListTag list = new ListTag();
-        int currentTick = server.getTickCount();
         for (TrackedRaid raid : activeRaids) {
             refreshLastKnownPose(raid);
-            list.add(serializeRaid(raid, currentTick));
+            list.add(serializeRaid(raid));
         }
         for (TrackedRaid raid : pendingRestore) {
-            list.add(serializeRaid(raid, currentTick));
+            list.add(serializeRaid(raid));
         }
-        data.setActiveRaidsNbt(list);
+        return list;
     }
 
     /** captures the ship's current pose for restoring accuracy. */
@@ -478,14 +524,13 @@ public class RaidManager {
         }
     }
 
-    /** parses saved raids once, then attaches each to its sub-level the same
-     * tick Sable makes it findable. Drops any that never appear after RESTORE_TIMEOUT_TICKS. */
+    /** parses saved raids once, then leases the chunks under each saved ship until Sable restores it,
+     * and attaches each raid the tick its sub-level appears. Drops any that never appear after RESTORE_TIMEOUT_TICKS. */
     private static void tickRestore(MinecraftServer server) {
-        RaidSavedData data = RaidSavedData.get(server);
         int currentTick = server.getTickCount();
 
         if (!restoreParsed) {
-            ListTag list = data.getStoredRaidsNbt();
+            ListTag list = RaidSavedData.get(server).getStoredRaidsNbt();
             for (int i = 0; i < list.size(); i++) {
                 TrackedRaid raid = deserializeRaid(list.getCompound(i), server, currentTick);
                 if (raid != null) pendingRestore.add(raid);
@@ -493,18 +538,25 @@ public class RaidManager {
             restoreParsed = true;
             if (pendingRestore.isEmpty()) {
                 restored = true;
-                data.clearStoredRaidsNbt();
                 return;
             }
             HostileSkies.LOGGER.info("Restore: {} raid(s) pending sub-level attach", pendingRestore.size());
         }
 
+        boolean lease = restoreTicksWaited % RaidChunks.LEASE_INTERVAL == 0;
         restoreTicksWaited++;
         pendingRestore.removeIf(raid -> {
             ServerSubLevelContainer container = SubLevelContainer.getContainer(raid.level);
             if (container == null) return false;
             SubLevel sl = container.getSubLevel(raid.subLevelId);
-            if (sl == null || sl.isRemoved()) return false;
+            if (sl == null) {
+                // Sable restores a saved ship once the chunks under it are ticking
+                if (lease && raid.lastKnownPos != null) {
+                    RaidChunks.leaseHullAround(raid.level, raid.subLevelId, raid.lastKnownPos, hullRadius(raid));
+                }
+                return false;
+            }
+            if (sl.isRemoved()) return false;
             activeRaids.add(raid);
             HostileSkies.LOGGER.info("Restored raid: {} ({}), phase={} (attached at tick {})",
                     raid.ship.name, raid.subLevelId, raid.phase, currentTick);
@@ -513,7 +565,6 @@ public class RaidManager {
 
         if (pendingRestore.isEmpty()) {
             restored = true;
-            data.clearStoredRaidsNbt();
             HostileSkies.LOGGER.info("Raid restore complete (at tick {})", currentTick);
         } else if (restoreTicksWaited > RESTORE_TIMEOUT_TICKS) {
             for (TrackedRaid raid : pendingRestore) {
@@ -522,11 +573,17 @@ public class RaidManager {
             }
             pendingRestore.clear();
             restored = true;
-            data.clearStoredRaidsNbt();
+            RaidSavedData.get(server).setDirty();
         }
     }
 
-    private static CompoundTag serializeRaid(TrackedRaid raid, int currentTick) {
+    /** Horizontal reach of the hull from its pose position at any heading. */
+    private static double hullRadius(TrackedRaid raid) {
+        return 0.5 * Math.hypot(raid.structureSize.getX(), raid.structureSize.getZ()) + 1;
+    }
+
+    private static CompoundTag serializeRaid(TrackedRaid raid) {
+        int currentTick = raid.level.getServer().getTickCount();
         CompoundTag tag = new CompoundTag();
         tag.putUUID("subLevelId", raid.subLevelId);
         tag.putString("shipId", raid.ship.id);
@@ -656,11 +713,13 @@ public class RaidManager {
         raid.loadedLastTick = false;
         raid.restoreHoldTicks = RESTORE_HOLD_MAX_TICKS;
         if (tag.contains("poseX")) {
-            raid.holdPos = new Vector3d(
+            raid.lastKnownPos = new Vector3d(
                     tag.getDouble("poseX"), tag.getDouble("poseY"), tag.getDouble("poseZ"));
-            raid.holdRot = new Quaterniond(
+            raid.lastKnownRot = new Quaterniond(
                     tag.getDouble("poseQX"), tag.getDouble("poseQY"),
                     tag.getDouble("poseQZ"), tag.getDouble("poseQW"));
+            raid.holdPos = new Vector3d(raid.lastKnownPos);
+            raid.holdRot = new Quaterniond(raid.lastKnownRot);
         }
         raid.pendingRemoval = tag.getBoolean("pendingRemoval");
         raid.departTicks = tag.getInt("departTicks");
@@ -865,7 +924,7 @@ public class RaidManager {
                 }
 
                 captain.addTag(CAPTAIN_TAG);
-                captain.addTag(CAPTAIN_RAID_PREFIX + raid.subLevelId.toString());
+                captain.addTag(raidTag(raid));
 
                 raid.level.addFreshEntity(captain);
 
@@ -921,6 +980,7 @@ public class RaidManager {
                 Mob crew = createMob(raid, entry.mob, seatWorld, entry.weapon, entry.enchantments);
                 if (crew == null) continue;
                 crew.setPos(seatWorld.x, seatWorld.y + 1.0, seatWorld.z);
+                crew.addTag(raidTag(raid));
                 raid.level.addFreshEntity(crew);
 
                 Vec3 crewPlotPos = new Vec3(
@@ -1619,37 +1679,39 @@ public class RaidManager {
 
     private static void despawn(TrackedRaid raid, SubLevel sl) {
         // Disassemble swivel bearings before removing the sub-level because
-        // their contraption entities live in the overworld and survive markRemoved() currently.
+        // their contraption entities live in the world and would outlive the ship
         if (sl instanceof ServerSubLevel ssl) {
             disassembleSwivels(ssl, raid.structureSize);
         }
 
-        BoundingBox3dc b = sl.boundingBox();
-        AABB shipArea = new AABB(b.minX(), b.minY(), b.minZ(), b.maxX(), b.maxY(), b.maxZ());
-
-        List<Entity> nearEntities = raid.level.getEntities((Entity) null, shipArea.inflate(15),
-                e -> !(e instanceof Player));
-        for (Entity e : nearEntities) {
-            HostileSkies.debug("Despawn cleanup (near): {} at {}",
-                    e.getType().toShortString(), e.blockPosition());
-            e.discard();
-        }
+        sendPetsToOwners(raid, sl);
         String tag = raidTag(raid);
-        List<Entity> tagged = new ArrayList<>();
+        List<Entity> owned = new ArrayList<>();
         for (Entity e : raid.level.getAllEntities()) {
-            if (!e.isRemoved() && e.getTags().contains(tag)) tagged.add(e);
+            if (!e.isRemoved() && e.getTags().contains(tag)) owned.add(e);
         }
-        tagged.forEach(Entity::discard);
-
-        // kills tagged sub-level entities anywhere in the plot
-        // and kicks everything else, safely back into the world
-        if (sl instanceof ServerSubLevel ssl2) {
-            ssl2.deleteAllEntities();
-        }
+        owned.forEach(Entity::discard);
         unlockAndDiscardChain(raid);
 
-        sl.markRemoved();
-        HostileSkies.LOGGER.info("Despawned raid, cleaned {} entities", nearEntities.size());
+        ServerSubLevelContainer container = SubLevelContainer.getContainer(raid.level);
+        if (container != null && !sl.isRemoved()) {
+            container.removeSubLevel(sl, SubLevelRemovalReason.REMOVED);
+        }
+        HostileSkies.LOGGER.info("Despawned raid, removed {} owned entities", owned.size());
+    }
+
+    /** Tamed animals aboard go to their owner instead of falling out of the sky,
+     *  except when the owner is offline or in another dimension. */
+    private static void sendPetsToOwners(TrackedRaid raid, SubLevel sl) {
+        List<Entity> pets = raid.level.getEntities((Entity) null, aboardArea(sl),
+                e -> e instanceof OwnableEntity o && o.getOwnerUUID() != null);
+        for (Entity pet : pets) {
+            if (!(((OwnableEntity) pet).getOwner() instanceof ServerPlayer owner)) continue;
+            pet.stopRiding();
+            pet.teleportTo(owner.getX(), owner.getY(), owner.getZ());
+            pet.resetFallDistance();
+            HostileSkies.debug("Sent {} to owner {}", pet.getType().toShortString(), owner.getName().getString());
+        }
     }
 
     /** Disassembles all swivel bearings to prevent orphaned contraption entities. */
@@ -1707,9 +1769,25 @@ public class RaidManager {
 
     private static Vector3d toVec(Vec3 v) { return new Vector3d(v.x, v.y, v.z); }
 
-    /** Tag carried by everything that belongs to one raid: its captain and the drops left aboard. */
+    /** The raid an entity belongs to, read from its raid tag. Null if untagged or the raid has ended. */
+    private static TrackedRaid raidOf(Entity entity) {
+        for (String tag : entity.getTags()) {
+            if (!tag.startsWith(RAID_TAG_PREFIX)) continue;
+            try {
+                UUID raidId = UUID.fromString(tag.substring(RAID_TAG_PREFIX.length()));
+                for (TrackedRaid raid : activeRaids) {
+                    if (raid.subLevelId.equals(raidId)) return raid;
+                }
+            } catch (IllegalArgumentException e) {
+                HostileSkies.LOGGER.warn("Invalid raid UUID in tag: {}", tag);
+            }
+        }
+        return null;
+    }
+
+    /** Tag carried by everything that belongs to a raid: its captain, crew, structure entities, and drops left aboard. */
     private static String raidTag(TrackedRaid raid) {
-        return CAPTAIN_RAID_PREFIX + raid.subLevelId;
+        return RAID_TAG_PREFIX + raid.subLevelId;
     }
 
     // Tracked raid state
