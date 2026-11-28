@@ -75,7 +75,7 @@ Basic example:
   "name": "My Ship",
   "tier": 1,
   "structure": "my_ship",
-  "requiredmods": [],
+  "requiredMods": [],
   "replaces": "hostile_skies:karve_t1",
   "dimensions": ["minecraft:overworld"],
  

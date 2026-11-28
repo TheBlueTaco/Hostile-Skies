@@ -2,7 +2,7 @@
   "name": "New Ship",
   "tier": 1,
   "structure": "newship_t1",
-  "requiredmods": [],
+  "requiredMods": [],
   "replaces": "hostile_skies:karve_t1",
   "dimensions": ["minecraft:overworld"],
 

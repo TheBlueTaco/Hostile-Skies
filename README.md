@@ -19,19 +19,21 @@ Hostile Skies adds patrolling pillager airships that hunt players from the skies
 ## Features
 
 - **Airship raids**: pillager ships spawn near players and circle overhead, waiting for a fight
-- **Tier progression**: killing raid captains unlocks bigger, badder ships over time
+- **Tier progression**: killing raid captains unlocks bigger, badder ships over time. A peace treaty can also be traded for that resets a player's kills.
 - **Bad Omen integration**: drink an ominous bottle to attract harder raids with multiplied loot
-- **Ship capture**: kill the captain and take their Captain's Orders to the helm
+- **Ship capture**: kill the captain and take their Captain's Orders to that ship's helm
 - **Mercy system**: dying aboard slows the ship down, giving you a chance to return and finish the raid
+- **Raids load their own chunks**: a raid keeps flying when nobody is nearby and survives restarts. Raids left alone for too long head home on their own
 - **Pacifist friendly**: players who never engage are never punished
 - **Detailed config**: Fully configurable spawn rates, crew scaling, and more
+- **Custom ships**: add your own ships with a datapack. See [CUSTOM_SHIPS.md](CUSTOM_SHIPS.md)
 
 ## Dependencies
 
 Required at runtime:
 
 - [Create](https://modrinth.com/mod/create/version/6.0.10+mc1.21.1) 6.0.10+
-- [Sable](https://modrinth.com/mod/sable/version/2.0.3+mc1.21.1) 2.0.3+
+- [Sable](https://modrinth.com/mod/sable/version/2.0.3+mc1.21.1) 2.0.0+
 - [Aeronautics (and simulated)](https://modrinth.com/mod/create-aeronautics/version/w7zlLnea) 1.3.0+
 
 ## License
@@ -45,7 +47,7 @@ for details.
 - The Creators of Create, Sable, and Aeronautics
 - Vorteks47 for help building the ships
 - Marume for making the logo
-- Corvinhoo for inspiration on the despawning system
+- Corvinhoo for inspiration on the emergency departure system
 
 ### Ship Credits
 - Rheo - Sky Reaver
