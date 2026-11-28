@@ -43,7 +43,7 @@ Adds pillager themed airship encounters to your world.
 [[dependencies.${mod_id}]]
     modId = "sable"
     type = "required"
-    versionRange = "[2.0.3,)"
+    versionRange = "[2.0.0,)"
     ordering = "AFTER"
     side = "BOTH"
 
