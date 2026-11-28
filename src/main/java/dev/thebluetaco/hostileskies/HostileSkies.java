@@ -2,12 +2,11 @@ package dev.thebluetaco.hostileskies;
 
 import com.mojang.logging.LogUtils;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
+import dev.ryanhcode.sable.api.sublevel.ServerSubLevelContainer;
+import dev.ryanhcode.sable.platform.SableEventPlatform;
 import dev.thebluetaco.hostileskies.command.NavDiagCommand;
 import dev.thebluetaco.hostileskies.command.SpawnRaidCommand;
-import dev.thebluetaco.hostileskies.raid.RaidConfig;
-import dev.thebluetaco.hostileskies.raid.RaidManager;
-import dev.thebluetaco.hostileskies.raid.RaidSavedData;
-import dev.thebluetaco.hostileskies.raid.RaidSpawnSystem;
+import dev.thebluetaco.hostileskies.raid.*;
 import dev.thebluetaco.hostileskies.registry.ModEntityTypes;
 import dev.thebluetaco.hostileskies.registry.ModItems;
 import dev.thebluetaco.hostileskies.ship.ShipRegistry;
@@ -79,6 +78,9 @@ public class HostileSkies {
             modContainer.registerExtensionPoint(IConfigScreenFactory.class, ConfigurationScreen::new);
         }
         LOGGER.info("Create Hostile Skies loading");
+        SableEventPlatform.INSTANCE.onSubLevelContainerReady((level, container) -> {
+            if (container instanceof ServerSubLevelContainer serverContainer) RaidDebris.observe(serverContainer);
+        });
     }
     private static Boolean lootrLoaded = null;
 

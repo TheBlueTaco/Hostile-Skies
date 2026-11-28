@@ -2,18 +2,17 @@ package dev.thebluetaco.hostileskies.raid;
 
 import dev.ryanhcode.sable.api.SubLevelAssemblyHelper;
 import dev.ryanhcode.sable.api.physics.handle.RigidBodyHandle;
-import dev.ryanhcode.sable.api.sublevel.ServerSubLevelContainer;
-import dev.ryanhcode.sable.api.sublevel.SubLevelContainer;
 import dev.ryanhcode.sable.companion.math.BoundingBox3i;
 import dev.ryanhcode.sable.companion.math.Pose3d;
 import dev.ryanhcode.sable.sublevel.ServerSubLevel;
-import dev.ryanhcode.sable.sublevel.SubLevel;
 import dev.ryanhcode.sable.sublevel.plot.EmbeddedPlotLevelAccessor;
-import dev.ryanhcode.sable.sublevel.storage.SubLevelRemovalReason;
 import dev.thebluetaco.hostileskies.HostileSkies;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Vec3i;
 import net.minecraft.core.particles.ParticleTypes;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.Tag;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.sounds.SoundEvent;
@@ -31,7 +30,7 @@ import java.util.*;
  * Drives the emergency departure explosion chain. Picks detonation points
  * spread through the ship's structure volume, fires them in order with
  * a delay, removes blocks, and launches pieces of debris as their own sub-levels.
- * One instance per emergency departure.
+ * RaidDebris tags and times out every piece. One instance per emergency departure.
  */
 public class DestructionSequence {
 
@@ -40,10 +39,6 @@ public class DestructionSequence {
     private static final float DEBRIS_IMPULSE_STRENGTH = 3.0F;
     private static final float DEBRIS_UPWARD_BIAS = 1.5F;
     private static final float DEBRIS_ANGULAR_STRENGTH = 4.0F;
-
-    // Debris tracker. Survives individual raid lifetimes
-    private static final List<TrackedDebris> allDebris = new ArrayList<>();
-    private record TrackedDebris(ServerLevel level, UUID subLevelId, long removalTick) {}
 
     private final ServerLevel level;
     private final Vec3i structureSize;
@@ -116,6 +111,49 @@ public class DestructionSequence {
             HostileSkies.LOGGER.info("Destruction chain complete, settling for {} ticks", settleTicks);
         }
         return false;
+    }
+
+    // Persistence
+
+    public CompoundTag save() {
+        CompoundTag tag = new CompoundTag();
+        tag.putInt("ticksSinceStart", ticksSinceStart);
+        tag.putInt("lastDetonationTick", lastDetonationTick);
+        tag.putInt("settleTicks", settleTicks);
+        tag.putInt("debrisPerDetonation", debrisPerDetonation);
+        tag.putFloat("detonationRadius", detonationRadius);
+        tag.putInt("totalDebris", totalDebris);
+        tag.putBoolean("chainComplete", chainComplete);
+
+        ListTag remaining = new ListTag();
+        schedule.forEach((tick, points) -> {
+            CompoundTag entry = new CompoundTag();
+            entry.putInt("tick", tick);
+            entry.putLongArray("points", points.stream().mapToLong(BlockPos::asLong).toArray());
+            remaining.add(entry);
+        });
+        tag.put("schedule", remaining);
+        return tag;
+    }
+
+    public static DestructionSequence load(ServerLevel level, Vec3i structureSize, Vec3i plotOffset, CompoundTag tag) {
+        DestructionSequence seq = new DestructionSequence(level, structureSize, plotOffset);
+        seq.ticksSinceStart = tag.getInt("ticksSinceStart");
+        seq.lastDetonationTick = tag.getInt("lastDetonationTick");
+        seq.settleTicks = tag.getInt("settleTicks");
+        seq.debrisPerDetonation = tag.getInt("debrisPerDetonation");
+        seq.detonationRadius = tag.getFloat("detonationRadius");
+        seq.totalDebris = tag.getInt("totalDebris");
+        seq.chainComplete = tag.getBoolean("chainComplete");
+
+        ListTag remaining = tag.getList("schedule", Tag.TAG_COMPOUND);
+        for (int i = 0; i < remaining.size(); i++) {
+            CompoundTag entry = remaining.getCompound(i);
+            List<BlockPos> points = new ArrayList<>();
+            for (long pos : entry.getLongArray("points")) points.add(BlockPos.of(pos));
+            seq.schedule.put(entry.getInt("tick"), points);
+        }
+        return seq;
     }
 
     // Detonation
@@ -213,8 +251,6 @@ public class DestructionSequence {
             if (debris == null) return false;
 
             queueDebrisImpulse(parentSl, debris, structPos, detonationCenter);
-            allDebris.add(new TrackedDebris(level, debris.getUniqueId(),
-                    level.getServer().getTickCount() + RaidConfig.debrisLifetimeSeconds.get() * 20L));
             return true;
         } catch (Exception e) {
             HostileSkies.LOGGER.warn("Failed to spawn debris at {}: {}", structPos, e.getMessage());
@@ -242,33 +278,6 @@ public class DestructionSequence {
                         (random.nextDouble() - 0.5) * DEBRIS_ANGULAR_STRENGTH,
                         (random.nextDouble() - 0.5) * DEBRIS_ANGULAR_STRENGTH,
                         (random.nextDouble() - 0.5) * DEBRIS_ANGULAR_STRENGTH)));
-    }
-
-    // Static debris cleanup
-
-    /** Removes expired debris sub-levels. Called every server tick, independent of any raid. */
-    public static void tickDebrisCleanup(ServerLevel level) {
-        if (allDebris.isEmpty()) return;
-        long currentTick = level.getServer().getTickCount();
-        allDebris.removeIf(d -> {
-            if (d.level != level || currentTick < d.removalTick) return false;
-            ServerSubLevelContainer container =
-                    (ServerSubLevelContainer) SubLevelContainer.getContainer(level);
-            if (container != null) {
-                // Remove instead of markRemoved(). Fixes a crash when cleaning up debris in the void sea
-                SubLevel sl = container.getSubLevel(d.subLevelId);
-                if (sl != null && !sl.isRemoved()) {
-                    container.removeSubLevel(sl, SubLevelRemovalReason.REMOVED);
-                    HostileSkies.debug("Cleaned up debris sub-level {}", d.subLevelId);
-                }
-            }
-            return true;
-        });
-    }
-
-    /** Clears all tracked debris (call on server stop). */
-    public static void clearAllDebris() {
-        allDebris.clear();
     }
 
     private record PendingDebrisImpulse(ServerSubLevel debris, Vector3d linear, Vector3d angular) {}

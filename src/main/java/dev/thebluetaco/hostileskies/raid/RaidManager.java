@@ -207,6 +207,7 @@ public class RaidManager {
             if (wheelPlotAbs.equals(raid.lockedWheelPos)) {
                 lockedWheelPositions.remove(raid.lockedWheelPos);
                 transition(raid, RaidPhase.CAPTURED, "ship captured by player");
+                RaidDebris.release(raid.subLevelId);
                 HostileSkies.LOGGER.info("Ship captured! Sub-level {} released to player",
                         raid.subLevelId);
                 return;
@@ -235,7 +236,7 @@ public class RaidManager {
     /** Runs after the final save, which still needs the live raids. */
     public static void onServerStopped() {
         HostileSkies.LOGGER.info("Server stopped. Saved {} raid(s)", activeRaids.size() + pendingRestore.size());
-        DestructionSequence.clearAllDebris();
+        RaidDebris.clear();
         activeRaids.clear();
         lockedWheelPositions.clear();
         pendingRestore.clear();
@@ -294,6 +295,22 @@ public class RaidManager {
                 new Vector3d(spawnOrigin.x, spawnOrigin.y, spawnOrigin.z), hullRadius(raid));
     }
 
+    /** True if the sub-level is a raid ship, flying or waiting to be restored. */
+    public static boolean isRaidShip(UUID subLevelId) {
+        return findRaid(subLevelId) != null;
+    }
+
+    /** True once this raid's destruction chain has started. */
+    public static boolean isSelfDestructing(UUID raidId) {
+        TrackedRaid raid = findRaid(raidId);
+        return raid != null && raid.destructionSequence != null;
+    }
+
+    /** False until saved raids are restored after a start. Until then a raid that isn't flying may still be on its way. */
+    public static boolean isRestoreComplete() {
+        return restored;
+    }
+
     // Main tick
 
     public static void tick(MinecraftServer server) {
@@ -302,9 +319,7 @@ public class RaidManager {
         }
 
         // Clean up expired debris
-        for (ServerLevel level : server.getAllLevels()) {
-            DestructionSequence.tickDebrisCleanup(level);
-        }
+        RaidDebris.tick(server);
 
         if (activeRaids.isEmpty()) return;
         int currentTick = server.getTickCount();
@@ -636,6 +651,9 @@ public class RaidManager {
             tag.putDouble("poseQW", raid.lastKnownRot.w);
         }
 
+        if (raid.destructionSequence != null) {
+            tag.put("destruction", raid.destructionSequence.save());
+        }
         raid.navigator.save(tag);
 
         ListTag players = new ListTag();
@@ -723,6 +741,10 @@ public class RaidManager {
         }
         raid.pendingRemoval = tag.getBoolean("pendingRemoval");
         raid.departTicks = tag.getInt("departTicks");
+        if (tag.contains("destruction")) {
+            raid.destructionSequence = DestructionSequence.load(
+                    level, raid.structureSize, raid.plotOffset, tag.getCompound("destruction"));
+        }
 
         raid.navigator.load(tag);
 
@@ -1782,6 +1804,12 @@ public class RaidManager {
                 HostileSkies.LOGGER.warn("Invalid raid UUID in tag: {}", tag);
             }
         }
+        return null;
+    }
+
+    private static TrackedRaid findRaid(UUID subLevelId) {
+        for (TrackedRaid raid : activeRaids) if (raid.subLevelId.equals(subLevelId)) return raid;
+        for (TrackedRaid raid : pendingRestore) if (raid.subLevelId.equals(subLevelId)) return raid;
         return null;
     }
 
